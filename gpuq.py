@@ -27,15 +27,17 @@ def smi(*args):
     return p.stdout.strip()
 
 
-def query(field):
-    return smi(
-        f"--query-{field}=gpu_uuid" if field == "compute-apps" else "--query-gpu=uuid",
-        "--format=csv,noheader",
-    ).splitlines()
+def busy_devices(ids):
+    busy = set(
+        smi("--query-compute-apps=gpu_uuid", "--format=csv,noheader").splitlines()
+    )
+    if not busy.issubset(ids):
+        raise RuntimeError("Cannot identify active GPU processes")
+    return busy
 
 
 def inventory():
-    ids = query("gpu")
+    ids = smi("--query-gpu=uuid", "--format=csv,noheader").splitlines()
     if (
         not ids
         or len(set(ids)) != len(ids)
@@ -160,9 +162,7 @@ def reserve(db, key, ids):
                 return []
             ready = len(candidates(db, key, ids)) >= j["count"]
         if ready:
-            busy = set(query("compute-apps"))
-            if not all(x.startswith("GPU-") for x in busy):
-                raise RuntimeError("Cannot identify active GPU processes")
+            busy = busy_devices(ids)
             with transaction(db):
                 available = [g for g in candidates(db, key, ids) if g not in busy]
                 if (
@@ -186,14 +186,19 @@ def subreaper():
         raise RuntimeError("Requires Linux pidfds and Python 3.10+")
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise RuntimeError("Cannot adopt orphaned workers")
+    Path("/proc/thread-self/children").read_text()
     os.close(os.pidfd_open(os.getpid()))
 
 
-def drain():
-    # A child cannot recycle its PID until reaped. Signal only our direct
-    # children, then repeat for newly adopted descendants until ECHILD.
+def drain(child):
+    # After signaling the group, reap and signal adopted children until ECHILD.
     deadline = time.monotonic() + GRACE
     notified = set()
+    # The unreaped session leader pins the PGID until waitpid below.
+    if child.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+            notified.add(child.pid)
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -203,8 +208,8 @@ def drain():
             notified.discard(pid)
             continue
         force = time.monotonic() >= deadline
-        for child in Path("/proc/thread-self/children").read_text().split():
-            pid = int(child)
+        for child_id in Path("/proc/thread-self/children").read_text().split():
+            pid = int(child_id)
             if pid in notified and not force:
                 continue
             try:
@@ -238,15 +243,20 @@ def launch(db, key, ids, args):
         flush=True,
     )
     child = subprocess.Popen(args.command, env=env, start_new_session=True)
-    while child.poll() is None:
-        j = job(db, key)
-        if STOP or j["cancel"]:
-            return 130
-        if j["watchdog"] and time.monotonic() - j["beat"] >= j["watchdog"]:
-            print(f"gpuq {key} missed progress heartbeat", file=sys.stderr)
-            return 124
-        time.sleep(POLL)
-    return child.returncode if child.returncode >= 0 else 128 - child.returncode
+    try:
+        while child.poll() is None:
+            now = time.monotonic()
+            j = job(db, key)
+            if STOP or j["cancel"]:
+                return 130
+            if j["watchdog"] and now - j["beat"] >= j["watchdog"]:
+                print(f"gpuq {key} missed progress heartbeat", file=sys.stderr)
+                return 124
+            time.sleep(POLL)
+        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+    finally:
+        drain(child)
+        child.poll()
 
 
 def run(db, args):
@@ -267,10 +277,14 @@ def run(db, args):
         try:
             return launch(db, key, chosen, args)
         finally:
-            db.execute("UPDATE jobs SET state='cleaning' WHERE id=?", (key,))
-            drain()
-            clocks(chosen, "unlocked")
-            db.execute("DELETE FROM jobs WHERE id=?", (key,))
+            # Never reset devices while any worker might still be alive.
+            try:
+                os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                clocks(chosen, "unlocked")
+                db.execute("DELETE FROM jobs WHERE id=?", (key,))
+            else:
+                raise RuntimeError("Worker cleanup incomplete, reservation held")
     finally:
         # Any exception during cleanup leaves a durable reservation.
         with transaction(db):
@@ -291,7 +305,8 @@ def recover(db, key):
             (os.getpid(), identity(os.getpid()), key),
         )
     ids = j["devices"].split()
-    if not set(ids) <= set(inventory()) or set(query("compute-apps")) & set(ids):
+    available = inventory()
+    if not set(ids) <= set(available) or busy_devices(available) & set(ids):
         raise RuntimeError("GPUs missing or busy")
     clocks(ids, "unlocked")
     db.execute("DELETE FROM jobs WHERE id=?", (key,))
@@ -301,29 +316,7 @@ def control(db, args):
     with transaction(db):
         sweep(db)
         if args.action == "status":
-            print("ID STATE GPUS CLOCK AGE BEAT NAME DEVICES")
-            for j in rows(db):
-                now = time.monotonic()
-                age = f"{int(now - j['started'])}s" if j["started"] else "-"
-                beat = (
-                    f"{int(now - j['beat'])}s"
-                    if j["watchdog"] and j["started"]
-                    else "-"
-                )
-                state = (
-                    "canceling" if j["cancel"] and j["state"] != "held" else j["state"]
-                )
-                print(
-                    j["id"],
-                    state,
-                    j["count"],
-                    j["clock"],
-                    age,
-                    beat,
-                    j["name"],
-                    ",".join(g[:12] for g in j["devices"].split()),
-                    j["note"],
-                )
+            snapshot = rows(db)
         elif args.action == "beat":
             key = os.environ.get("GPUQ_JOB")
             if not key or job(db, key)["state"] != "running":
@@ -333,6 +326,25 @@ def control(db, args):
             if job(db, args.id)["state"] == "held":
                 raise RuntimeError("Inspect the workers before using recover")
             db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (args.id,))
+
+    if args.action == "status":
+        print("ID STATE GPUS CLOCK AGE BEAT NAME DEVICES")
+        for j in snapshot:
+            now = time.monotonic()
+            age = f"{int(now - j['started'])}s" if j["started"] else "-"
+            beat = f"{int(now - j['beat'])}s" if j["watchdog"] and j["started"] else "-"
+            state = "canceling" if j["cancel"] and j["state"] != "held" else j["state"]
+            print(
+                j["id"],
+                state,
+                j["count"],
+                j["clock"],
+                age,
+                beat,
+                j["name"],
+                ",".join(g[:12] for g in j["devices"].split()),
+                j["note"],
+            )
 
 
 def positive(value):
