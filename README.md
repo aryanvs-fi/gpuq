@@ -10,7 +10,7 @@ gpuq status
 gpuq cancel 12
 ```
 
-Use one shell per job. Requests start in order as whole groups. Two four-GPU jobs fit on an eight-GPU node. Clocks default to unlocked and reset on exit.
+Use one shell per job. Requests start in order as whole groups. Two four-GPU jobs fit on an eight-GPU node. Jobs inherit clocks by default. Use `--clock unlocked` or a MHz value to manage clocks and reset them on exit.
 
 Every agent must use gpuq on the same host and respect `CUDA_VISIBLE_DEVICES`. Use local device numbers starting at zero. Keep the command in the foreground.
 

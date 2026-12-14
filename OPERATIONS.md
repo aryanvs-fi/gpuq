@@ -1,6 +1,6 @@
 # Operating gpuq
 
-Use Linux with Python 3.10+, pidfds, procfs, full NVIDIA GPUs and permission to set and reset GPU clocks with nvidia-smi. Use a dedicated node with unlocked clocks at handoff. Use supported graphics clock values in MHz. A clock request is a driver setting, not a guarantee against power or thermal throttling.
+Use Linux with Python 3.10+, pidfds, procfs, full NVIDIA GPUs and nvidia-smi. Explicit clock modes require driver permission. They first reset clocks to verify access and fail before launch if denied. Default jobs leave clocks untouched. Use a dedicated node with unlocked clocks at handoff. Use supported graphics clock values in MHz. A clock request is a driver setting, not a guarantee against power or thermal throttling.
 
 Each node schedules independently. Connect to the chosen node and run there. All agents on that node must share one trusted Unix user, PID namespace, GPU inventory and local /var/tmp/gpuq directory. Keep the queue database in place. Do not put it on a network filesystem or run competing schedulers in other containers. Jobs cannot span nodes.
 
@@ -18,4 +18,4 @@ Cancellation sends TERM and escalates to KILL after five seconds. Detached desce
 
 ## Recovery
 
-A dead waiter is removed automatically. Lost supervisors and failed cleanup leave devices held. Check `gpuq status`, inspect the process tree and GPU clients, stop any surviving workers from that job and fix driver errors. Only then run `gpuq recover ID --workers-gone`. An empty nvidia-smi listing alone cannot rule out a worker that has yet to initialize CUDA. Recovery checks for active compute clients and resets clocks before releasing the reservation.
+A dead waiter is removed automatically. Lost supervisors and failed cleanup leave devices held. Check `gpuq status`, inspect the process tree and GPU clients, stop any surviving workers from that job and fix driver errors. Only then run `gpuq recover ID --workers-gone`. An empty nvidia-smi listing alone cannot rule out a worker that has yet to initialize CUDA. Recovery checks for active compute clients and resets managed clocks before releasing the reservation.

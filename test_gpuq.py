@@ -155,7 +155,7 @@ esac
             (self.root / "clocks").read_text().splitlines(),
             [
                 f"GPU-{i} {x}"
-                for x in ("--lock-gpu-clocks=1200,1200", "-rgc")
+                for x in ("-rgc", "--lock-gpu-clocks=1200,1200", "-rgc")
                 for i in (0, 1)
             ],
         )
@@ -184,7 +184,14 @@ esac
             self.assertFalse(Path(f"/proc/{pid}").exists())
         self.assertEqual(gpuq.rows(self.db), [])
         (self.root / "fail").touch()
-        self.assertNotEqual(cli("run", "--", "true"), 0)
+        self.assertNotEqual(cli("run", "--clock", "1500", "--", "true"), 0)
+        self.assertEqual(gpuq.rows(self.db), [])
+        self.assertEqual(cli("run", "--", "true"), 0)
+        (self.root / "fail").unlink()
+        self.assertNotEqual(
+            cli("run", "--clock", "unlocked", "--", "sh", "-c", 'touch "$QROOT/fail"'),
+            0,
+        )
         held = gpuq.rows(self.db)[0]
         self.assertEqual(held["state"], "held")
         (self.root / "fail").unlink()

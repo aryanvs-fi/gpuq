@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import ctypes
+import fcntl
 import os
 import signal
 import sqlite3
@@ -18,12 +19,13 @@ GRACE = 5
 STOP = False
 
 
-def smi(*args):
+def smi(*args, pass_fds=()):
     p = subprocess.run(
         ["nvidia-smi", *args],
         capture_output=True,
         text=True,
         timeout=20,
+        pass_fds=pass_fds,
         check=False,
         start_new_session=True,
     )
@@ -56,11 +58,18 @@ def clocks(ids, mode):
     errors = []
     for gpu in ids:
         try:
-            result = smi(
-                "-i",
-                gpu,
-                "-rgc" if mode == "unlocked" else f"--lock-gpu-clocks={mode},{mode}",
-            )
+            # The helper inherits this lock. If its supervisor dies, a
+            # recovery cannot finish until the old driver call exits.
+            with (ROOT / f"{gpu}.clock").open("a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = smi(
+                    "-i",
+                    gpu,
+                    "-rgc"
+                    if mode == "unlocked"
+                    else f"--lock-gpu-clocks={mode},{mode}",
+                    pass_fds=(guard.fileno(),),
+                )
             if any(
                 s in result.lower()
                 for s in ("not supported", "permission", "failed", "error")
@@ -212,7 +221,8 @@ def drain(child):
     deadline = time.monotonic() + GRACE
     notified = {}
     # The unreaped session leader pins the PGID until waitpid below.
-    if child.returncode is None:
+    leader = child.pid if child.returncode is None else None
+    if leader:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGTERM)
             notified[child.pid] = deadline
@@ -222,9 +232,15 @@ def drain(child):
         except ChildProcessError:
             return
         if pid:
+            if pid == leader:
+                leader = None
             notified.pop(pid, None)
             continue
         now = time.monotonic()
+        if leader and now >= deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(leader, signal.SIGKILL)
+            leader = None
         for child_id in Path("/proc/thread-self/children").read_text().split():
             pid = int(child_id)
             # Give a newly adopted session its own grace period. Bound the
@@ -247,7 +263,8 @@ def drain(child):
 
 
 def launch(db, key, ids, args):
-    clocks(ids, args.clock)
+    if args.clock.isdigit():
+        clocks(ids, args.clock)
     with transaction(db):
         if STOP or job(db, key)["cancel"]:
             return 130
@@ -294,6 +311,15 @@ def run(db, args):
         chosen = reserve(db, key, ids)
         if not chosen:
             return 130
+        manage = args.clock != "inherit"
+        if manage:
+            # Establish reset capability before attempting a lock. At this
+            # point we have neither set a lock nor started a workload.
+            try:
+                clocks(chosen, "unlocked")
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                db.execute("DELETE FROM jobs WHERE id=?", (key,))
+                raise
         try:
             return launch(db, key, chosen, args)
         finally:
@@ -301,7 +327,8 @@ def run(db, args):
             try:
                 os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                clocks(chosen, "unlocked")
+                if manage:
+                    clocks(chosen, "unlocked")
                 db.execute("DELETE FROM jobs WHERE id=?", (key,))
             else:
                 raise RuntimeError("Worker cleanup incomplete, reservation held")
@@ -328,7 +355,8 @@ def recover(db, key):
     available = inventory()
     if not set(ids) <= set(available) or busy_devices(available) & set(ids):
         raise RuntimeError("GPUs missing or busy")
-    clocks(ids, "unlocked")
+    if j["clock"] != "inherit":
+        clocks(ids, "unlocked")
     db.execute("DELETE FROM jobs WHERE id=?", (key,))
 
 
@@ -351,8 +379,9 @@ def control(db, args):
         print("ID STATE GPUS CLOCK AGE BEAT NAME DEVICES")
         for j in snapshot:
             now = time.monotonic()
-            age = f"{int(now - j['started'])}s" if j["started"] else "-"
-            beat = f"{int(now - j['beat'])}s" if j["watchdog"] and j["started"] else "-"
+            active = j["started"] and j["state"] != "held"
+            age = f"{int(now - j['started'])}s" if active else "-"
+            beat = f"{int(now - j['beat'])}s" if j["watchdog"] and active else "-"
             state = "canceling" if j["cancel"] and j["state"] != "held" else j["state"]
             print(
                 j["id"],
@@ -387,8 +416,8 @@ def main():
     start.add_argument("--name")
     start.add_argument(
         "--clock",
-        default="unlocked",
-        type=lambda x: x if x == "unlocked" else str(positive(x)),
+        default="inherit",
+        type=lambda x: x if x in ("unlocked", "inherit") else str(positive(x)),
     )
     start.add_argument("--watchdog", type=positive, metavar="SECONDS")
     start.add_argument("command", nargs=argparse.REMAINDER)
