@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import gpuq
 
+real_identity = gpuq.identity
 IDS = [f"GPU-{n}" for n in range(8)]
 
 
@@ -66,9 +67,18 @@ class Queue(unittest.TestCase):
         self.submit(8)
         with patch.object(gpuq, "busy_devices", return_value=IDS[:1]):
             self.assertEqual(gpuq.reserve(self.db, key, IDS), IDS[1:3])
-        with patch.object(gpuq, "identity", side_effect=PermissionError):
+        with (
+            patch.object(gpuq, "identity", real_identity),
+            patch.object(
+                Path,
+                "read_text",
+                side_effect=["boot", PermissionError, "boot", PermissionError],
+            ),
+        ):
             gpuq.sweep(self.db)
-            self.assertEqual(len(gpuq.rows(self.db)), 2)
+            self.assertEqual(
+                [j["state"] for j in gpuq.rows(self.db)], ["starting", "queued"]
+            )
         with patch.object(gpuq, "identity", return_value=None):
             gpuq.sweep(self.db)
         self.assertEqual(len(gpuq.rows(self.db)), 1)
