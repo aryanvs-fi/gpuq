@@ -89,7 +89,7 @@ def identity(pid):
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         if fields[0] not in ("Z", "X"):
             return boot + ":" + fields[19]
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
+    except (FileNotFoundError, ProcessLookupError):
         pass
     return None
 
@@ -132,7 +132,11 @@ def rows(db):
 
 def sweep(db):
     for j in rows(db):
-        if j["state"] == "held" or identity(j["pid"]) == j["owner"]:
+        try:
+            if j["state"] == "held" or identity(j["pid"]) == j["owner"]:
+                continue
+        except PermissionError:
+            # A restricted view of procfs cannot prove a supervisor died.
             continue
         if j["devices"]:
             db.execute(

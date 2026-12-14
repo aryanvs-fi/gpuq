@@ -66,6 +66,9 @@ class Queue(unittest.TestCase):
         self.submit(8)
         with patch.object(gpuq, "busy_devices", return_value=IDS[:1]):
             self.assertEqual(gpuq.reserve(self.db, key, IDS), IDS[1:3])
+        with patch.object(gpuq, "identity", side_effect=PermissionError):
+            gpuq.sweep(self.db)
+            self.assertEqual(len(gpuq.rows(self.db)), 2)
         with patch.object(gpuq, "identity", return_value=None):
             gpuq.sweep(self.db)
         self.assertEqual(len(gpuq.rows(self.db)), 1)
