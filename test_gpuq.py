@@ -74,6 +74,27 @@ class Queue(unittest.TestCase):
             gpuq.candidates(self.db, self.submit(1), IDS), IDS[:1] + IDS[3:]
         )
 
+    def test_partial_clock_reset(self):
+        with patch.object(
+            gpuq,
+            "smi",
+            side_effect=[
+                RuntimeError("driver failed"),
+                "Warning: persistence mode disabled",
+            ],
+        ) as driver:
+            with self.assertRaisesRegex(RuntimeError, "GPU-0"):
+                gpuq.clocks(IDS[:2], "unlocked")
+            self.assertEqual(driver.call_count, 2)
+
+    def test_missing_identity(self):
+        with (
+            patch.object(gpuq, "identity", return_value=None),
+            self.assertRaisesRegex(RuntimeError, "identity"),
+        ):
+            self.submit(1)
+        self.assertEqual(gpuq.rows(self.db), [])
+
     def test_recovery_rejects_unknown_clients(self):
         key = self.submit(1)
         self.db.execute("UPDATE jobs SET state='held', devices='GPU-0'")
@@ -151,7 +172,9 @@ esac
             env=env,
         ) as proc:
             for _ in range(100):
-                if (self.root / "pid").exists():
+                if (self.root / "pid").exists() and (
+                    self.root / "pid"
+                ).read_text().strip():
                     break
                 time.sleep(0.05)
             pid = int((self.root / "pid").read_text())

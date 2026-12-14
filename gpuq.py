@@ -20,7 +20,12 @@ STOP = False
 
 def smi(*args):
     p = subprocess.run(
-        ["nvidia-smi", *args], capture_output=True, text=True, timeout=20, check=False
+        ["nvidia-smi", *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+        start_new_session=True,
     )
     if p.returncode:
         raise RuntimeError((p.stderr or p.stdout or "nvidia-smi failed").strip())
@@ -48,31 +53,43 @@ def inventory():
 
 
 def clocks(ids, mode):
+    errors = []
     for gpu in ids:
-        result = smi(
-            "-i",
-            gpu,
-            "-rgc" if mode == "unlocked" else f"--lock-gpu-clocks={mode},{mode}",
-        )
-        if any(
-            s in result.lower()
-            for s in ("not supported", "permission", "failed", "error", "warning")
-        ):
-            raise RuntimeError(result)
+        try:
+            result = smi(
+                "-i",
+                gpu,
+                "-rgc" if mode == "unlocked" else f"--lock-gpu-clocks={mode},{mode}",
+            )
+            if any(
+                s in result.lower()
+                for s in ("not supported", "permission", "failed", "error")
+            ):
+                raise RuntimeError(result)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if mode != "unlocked":
+                raise
+            errors.append(f"{gpu} {exc}")
+    if errors:
+        raise RuntimeError("Clock reset failed on " + ", ".join(errors))
 
 
 def identity(pid):
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         if fields[0] not in ("Z", "X"):
-            return (
-                Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                + ":"
-                + fields[19]
-            )
+            return boot + ":" + fields[19]
     except (FileNotFoundError, ProcessLookupError):
         pass
     return None
+
+
+def owner():
+    value = identity(os.getpid())
+    if not value:
+        raise RuntimeError("Cannot establish supervisor identity")
+    return value
 
 
 @contextlib.contextmanager
@@ -132,7 +149,7 @@ def enqueue(db, args):
             (
                 args.name or Path(args.command[0]).name,
                 os.getpid(),
-                identity(os.getpid()),
+                owner(),
                 args.gpus,
                 args.clock,
                 time.monotonic(),
@@ -193,23 +210,26 @@ def subreaper():
 def drain(child):
     # After signaling the group, reap and signal adopted children until ECHILD.
     deadline = time.monotonic() + GRACE
-    notified = set()
+    notified = {}
     # The unreaped session leader pins the PGID until waitpid below.
     if child.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGTERM)
-            notified.add(child.pid)
+            notified[child.pid] = deadline
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return
         if pid:
-            notified.discard(pid)
+            notified.pop(pid, None)
             continue
-        force = time.monotonic() >= deadline
+        now = time.monotonic()
         for child_id in Path("/proc/thread-self/children").read_text().split():
             pid = int(child_id)
+            # Give a newly adopted session its own grace period. Bound the
+            # extension so a process that keeps forking cannot defer KILL.
+            force = now >= notified.get(pid, deadline + GRACE)
             if pid in notified and not force:
                 continue
             try:
@@ -220,7 +240,7 @@ def drain(child):
                     )
                 finally:
                     os.close(fd)
-                notified.add(pid)
+                notified[pid] = min(now + GRACE, deadline + GRACE)
             except ProcessLookupError:
                 pass
         time.sleep(0.05)
@@ -302,7 +322,7 @@ def recover(db, key):
             raise RuntimeError("Only held jobs can be recovered")
         db.execute(
             "UPDATE jobs SET state='cleaning',pid=?,owner=? WHERE id=?",
-            (os.getpid(), identity(os.getpid()), key),
+            (os.getpid(), owner(), key),
         )
     ids = j["devices"].split()
     available = inventory()

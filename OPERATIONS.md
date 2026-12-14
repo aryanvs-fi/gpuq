@@ -14,7 +14,7 @@ The queue skips devices with visible compute clients. The driver check cannot pr
 
 No runtime limit applies. Use `gpuq run --watchdog 600 -- python train.py` to require a progress signal at least every 600 seconds, including startup. Call `gpuq beat` from the job after useful progress, for example a completed step. A background timer would hide a deadlock. The watchdog exits with 124. Without it, inspect the logs and use `gpuq cancel ID` for a stuck job.
 
-Cancellation sends TERM and escalates to KILL after five seconds. The supervisor waits for descendants, including detached workers, before resetting clocks. Uninterruptible processes can delay cleanup. Keep the supervisor alive until it finishes. Use tmux if you need to disconnect.
+Cancellation sends TERM and escalates to KILL after five seconds. Detached descendants adopted late can receive up to five extra seconds. The supervisor waits for descendants, including detached workers, before resetting clocks. Uninterruptible processes can delay cleanup. Keep the supervisor alive until it finishes. Use tmux if you need to disconnect.
 
 ## Recovery
 
