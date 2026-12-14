@@ -1,6 +1,6 @@
 # Operating gpuq
 
-Use Linux with Python 3.10+, pidfds, procfs, full NVIDIA GPUs and nvidia-smi. Explicit clock modes require driver permission. They first reset clocks to verify access and fail before launch if denied. Default jobs leave clocks untouched. Use a dedicated node with unlocked clocks at handoff. Use supported graphics clock values in MHz. A clock request is a driver setting, not a guarantee against power or thermal throttling.
+Jobs run in a new session without a controlling terminal. Use Linux with Python 3.10+, pidfds, procfs, full NVIDIA GPUs and nvidia-smi. Explicit clock modes require driver permission. They first reset clocks to verify access and fail before launch if denied. Default jobs leave clocks untouched. Use a dedicated node with unlocked clocks at handoff. Use supported graphics clock values in MHz. A clock request is a driver setting, not a guarantee against power or thermal throttling.
 
 Each node schedules independently. Connect to the chosen node and run there. All agents on that node must share one trusted Unix user, PID namespace, GPU inventory and local /var/tmp/gpuq directory. Keep the queue database in place. Do not put it on a network filesystem or run competing schedulers in other containers. Jobs cannot span nodes.
 
