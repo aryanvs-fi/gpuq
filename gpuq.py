@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""A single-host queue for trusted Linux workers sharing NVIDIA GPUs."""
+
+import argparse
+import contextlib
+import ctypes
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path("/var/tmp/gpuq")
+POLL = 0.25
+GRACE = 5
+STOP = False
+
+
+def smi(*args):
+    p = subprocess.run(
+        ["nvidia-smi", *args], capture_output=True, text=True, timeout=20, check=False
+    )
+    if p.returncode:
+        raise RuntimeError((p.stderr or p.stdout or "nvidia-smi failed").strip())
+    return p.stdout.strip()
+
+
+def query(field):
+    return smi(
+        f"--query-{field}=gpu_uuid" if field == "compute-apps" else "--query-gpu=uuid",
+        "--format=csv,noheader",
+    ).splitlines()
+
+
+def inventory():
+    ids = query("gpu")
+    if (
+        not ids
+        or len(set(ids)) != len(ids)
+        or not all(i.startswith("GPU-") for i in ids)
+    ):
+        raise RuntimeError("Expected distinct full NVIDIA GPUs")
+    return ids
+
+
+def clocks(ids, mode):
+    for gpu in ids:
+        result = smi(
+            "-i",
+            gpu,
+            "-rgc" if mode == "unlocked" else f"--lock-gpu-clocks={mode},{mode}",
+        )
+        if any(
+            s in result.lower()
+            for s in ("not supported", "permission", "failed", "error", "warning")
+        ):
+            raise RuntimeError(result)
+
+
+def identity(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] not in ("Z", "X"):
+            return (
+                Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                + ":"
+                + fields[19]
+            )
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        yield
+
+
+def connect():
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    if (
+        ROOT.is_symlink()
+        or ROOT.stat().st_uid != os.geteuid()
+        or ROOT.stat().st_mode & 0o077
+    ):
+        raise RuntimeError(f"{ROOT} must be private and owned by the queue user")
+    db = sqlite3.connect(ROOT / "queue.db", timeout=30, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, pid INTEGER, owner TEXT,
+        count INTEGER, clock TEXT, state TEXT, devices TEXT DEFAULT '',
+        cancel INTEGER DEFAULT 0, beat REAL, started REAL, watchdog INTEGER,
+        note TEXT DEFAULT '')""")
+    return db
+
+
+def rows(db):
+    return db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+
+
+def sweep(db):
+    for j in rows(db):
+        if j["state"] == "held" or identity(j["pid"]) == j["owner"]:
+            continue
+        if j["devices"]:
+            db.execute(
+                "UPDATE jobs SET state='held',note='supervisor lost' WHERE id=?",
+                (j["id"],),
+            )
+        else:
+            db.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
+
+
+def job(db, key):
+    row = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+    if row is None:
+        raise RuntimeError(f"No active job {key}")
+    return row
+
+
+def enqueue(db, args):
+    with transaction(db):
+        return db.execute(
+            """INSERT INTO jobs(name,pid,owner,count,clock,state,beat,watchdog)
+            VALUES(?,?,?,?,?,'queued',?,?)""",
+            (
+                args.name or Path(args.command[0]).name,
+                os.getpid(),
+                identity(os.getpid()),
+                args.gpus,
+                args.clock,
+                time.monotonic(),
+                args.watchdog,
+            ),
+        ).lastrowid
+
+
+def candidates(db, key, ids):
+    available = dict.fromkeys(ids)
+    first = None
+    for j in rows(db):
+        if j["state"] == "queued" and not j["cancel"] and first is None:
+            first = j["id"]
+        for gpu in j["devices"].split():
+            available.pop(gpu, None)
+    return list(available) if first == key else []
+
+
+def reserve(db, key, ids):
+    # Only the head polls the driver. Never hold the writer lock during I/O.
+    while not STOP:
+        with transaction(db):
+            sweep(db)
+            j = job(db, key)
+            if j["cancel"]:
+                return []
+            ready = len(candidates(db, key, ids)) >= j["count"]
+        if ready:
+            busy = set(query("compute-apps"))
+            if not all(x.startswith("GPU-") for x in busy):
+                raise RuntimeError("Cannot identify active GPU processes")
+            with transaction(db):
+                available = [g for g in candidates(db, key, ids) if g not in busy]
+                if (
+                    len(available) >= j["count"]
+                    and not job(db, key)["cancel"]
+                    and not STOP
+                ):
+                    chosen = available[: j["count"]]
+                    db.execute(
+                        "UPDATE jobs SET state='starting',devices=? WHERE id=?",
+                        (" ".join(chosen), key),
+                    )
+                    return chosen
+        time.sleep(POLL)
+    return []
+
+
+def subreaper():
+    # Adopt orphaned workers, including children that call setsid().
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("Requires Linux pidfds and Python 3.10+")
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError("Cannot adopt orphaned workers")
+    os.close(os.pidfd_open(os.getpid()))
+
+
+def drain():
+    # A child cannot recycle its PID until reaped. Signal only our direct
+    # children, then repeat for newly adopted descendants until ECHILD.
+    deadline = time.monotonic() + GRACE
+    notified = set()
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid:
+            notified.discard(pid)
+            continue
+        force = time.monotonic() >= deadline
+        for child in Path("/proc/thread-self/children").read_text().split():
+            pid = int(child)
+            if pid in notified and not force:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+                try:
+                    signal.pidfd_send_signal(
+                        fd, signal.SIGKILL if force else signal.SIGTERM
+                    )
+                finally:
+                    os.close(fd)
+                notified.add(pid)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+
+
+def launch(db, key, ids, args):
+    clocks(ids, args.clock)
+    with transaction(db):
+        if STOP or job(db, key)["cancel"]:
+            return 130
+        now = time.monotonic()
+        db.execute(
+            "UPDATE jobs SET state='running',started=?,beat=? WHERE id=?",
+            (now, now, key),
+        )
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(ids), GPUQ_JOB=str(key))
+    print(
+        f"gpuq {key} running on {env['CUDA_VISIBLE_DEVICES']}",
+        file=sys.stderr,
+        flush=True,
+    )
+    child = subprocess.Popen(args.command, env=env, start_new_session=True)
+    while child.poll() is None:
+        j = job(db, key)
+        if STOP or j["cancel"]:
+            return 130
+        if j["watchdog"] and time.monotonic() - j["beat"] >= j["watchdog"]:
+            print(f"gpuq {key} missed progress heartbeat", file=sys.stderr)
+            return 124
+        time.sleep(POLL)
+    return child.returncode if child.returncode >= 0 else 128 - child.returncode
+
+
+def run(db, args):
+    if "GPUQ_JOB" in os.environ:
+        raise RuntimeError(
+            "Nested reservations can deadlock. Request all GPUs together."
+        )
+    subreaper()
+    ids = inventory()
+    if args.gpus > len(ids):
+        raise RuntimeError(f"Only {len(ids)} GPUs on this node")
+    key = enqueue(db, args)
+    try:
+        print(f"gpuq {key} queued", file=sys.stderr, flush=True)
+        chosen = reserve(db, key, ids)
+        if not chosen:
+            return 130
+        try:
+            return launch(db, key, chosen, args)
+        finally:
+            db.execute("UPDATE jobs SET state='cleaning' WHERE id=?", (key,))
+            drain()
+            clocks(chosen, "unlocked")
+            db.execute("DELETE FROM jobs WHERE id=?", (key,))
+    finally:
+        # Any exception during cleanup leaves a durable reservation.
+        with transaction(db):
+            db.execute("DELETE FROM jobs WHERE id=? AND devices=''", (key,))
+            db.execute(
+                "UPDATE jobs SET state='held',note='cleanup failed' WHERE id=?", (key,)
+            )
+
+
+def recover(db, key):
+    with transaction(db):
+        sweep(db)
+        j = job(db, key)
+        if j["state"] != "held":
+            raise RuntimeError("Only held jobs can be recovered")
+        db.execute(
+            "UPDATE jobs SET state='cleaning',pid=?,owner=? WHERE id=?",
+            (os.getpid(), identity(os.getpid()), key),
+        )
+    ids = j["devices"].split()
+    if not set(ids) <= set(inventory()) or set(query("compute-apps")) & set(ids):
+        raise RuntimeError("GPUs missing or busy")
+    clocks(ids, "unlocked")
+    db.execute("DELETE FROM jobs WHERE id=?", (key,))
+
+
+def control(db, args):
+    with transaction(db):
+        sweep(db)
+        if args.action == "status":
+            print("ID STATE GPUS CLOCK AGE BEAT NAME DEVICES")
+            for j in rows(db):
+                now = time.monotonic()
+                age = f"{int(now - j['started'])}s" if j["started"] else "-"
+                beat = (
+                    f"{int(now - j['beat'])}s"
+                    if j["watchdog"] and j["started"]
+                    else "-"
+                )
+                state = (
+                    "canceling" if j["cancel"] and j["state"] != "held" else j["state"]
+                )
+                print(
+                    j["id"],
+                    state,
+                    j["count"],
+                    j["clock"],
+                    age,
+                    beat,
+                    j["name"],
+                    ",".join(g[:12] for g in j["devices"].split()),
+                    j["note"],
+                )
+        elif args.action == "beat":
+            key = os.environ.get("GPUQ_JOB")
+            if not key or job(db, key)["state"] != "running":
+                raise RuntimeError("Call beat inside a running job")
+            db.execute("UPDATE jobs SET beat=? WHERE id=?", (time.monotonic(), key))
+        elif args.action == "cancel":
+            if job(db, args.id)["state"] == "held":
+                raise RuntimeError("Inspect the workers before using recover")
+            db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (args.id,))
+
+
+def positive(value):
+    number = int(value)
+    if not 0 < number <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("Expected a positive integer")
+    return number
+
+
+def stop(*_):
+    global STOP
+    STOP = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    start = commands.add_parser("run")
+    start.add_argument("-g", "--gpus", type=positive, default=1)
+    start.add_argument("--name")
+    start.add_argument(
+        "--clock",
+        default="unlocked",
+        type=lambda x: x if x == "unlocked" else str(positive(x)),
+    )
+    start.add_argument("--watchdog", type=positive, metavar="SECONDS")
+    start.add_argument("command", nargs=argparse.REMAINDER)
+    commands.add_parser("status")
+    commands.add_parser("beat")
+    commands.add_parser("cancel").add_argument("id", type=positive)
+    repair = commands.add_parser("recover")
+    repair.add_argument("id", type=positive)
+    repair.add_argument("--workers-gone", action="store_true", required=True)
+    args = parser.parse_args()
+    if args.action == "run":
+        if args.command[:1] == ["--"]:
+            args.command.pop(0)
+        if not args.command:
+            parser.error("Expected a command after --")
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, stop)
+    with contextlib.closing(connect()) as db:
+        if args.action == "run":
+            return run(db, args)
+        if args.action == "recover":
+            return recover(db, args.id)
+        return control(db, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        sys.exit(f"gpuq: {exc}")
