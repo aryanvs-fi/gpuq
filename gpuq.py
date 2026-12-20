@@ -196,14 +196,14 @@ def plan(snapshot, key, ids):
             continue
         if row["state"] != "queued":
             continue
-        eligible = row["note"] == "gang"
-        capacity = len(free) if eligible else max(0, len(free) - protected)
+        follower = row["note"] == "gang follower"
+        capacity = len(free) if follower else max(0, len(free) - protected)
         if row["id"] == key:
             return free[:capacity]
         if row["count"] <= capacity:
             del free[: row["count"]]
         elif aged:
-            if eligible or not protected:
+            if follower or not protected:
                 return []
             protected = len(free)
     return []
@@ -366,6 +366,7 @@ class Gang:
                             state["phase"] = "prepare" if status == "reserved" else "go"
             # Acquire in a global order, even if local job IDs disagree.
             # Later hosts stay outside the local queue until their turn.
+            self.follower = self.host != min(members)
             self.eligible = all(
                 name >= self.host or member[1] == "reserved"
                 for name, member in members.items()
@@ -436,8 +437,8 @@ class Gang:
             elif not chosen and self.eligible:
                 if not queued:
                     db.execute(
-                        "UPDATE jobs SET state='queued' WHERE id=?",
-                        (key,),
+                        "UPDATE jobs SET state='queued',note=? WHERE id=?",
+                        ("gang follower" if self.follower else "gang", key),
                     )
                     queued = True
                 chosen = try_reserve(db, key, ids, "gathering")

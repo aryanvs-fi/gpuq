@@ -159,8 +159,12 @@ class Gang(QueueCase):
             )
             small = self.submit(2)
             refill = self.submit(1)
+            leader = self.submit(6)
+            self.db.execute("UPDATE jobs SET note='gang' WHERE id=?", (leader,))
             incoming = self.submit(6)
-            self.db.execute("UPDATE jobs SET note='gang' WHERE id=?", (incoming,))
+            self.db.execute(
+                "UPDATE jobs SET note='gang follower' WHERE id=?", (incoming,)
+            )
             self.ready(a, b)
 
             def observe(_):
@@ -169,6 +173,7 @@ class Gang(QueueCase):
                 self.assertFalse(b.eligible)
                 self.assertEqual(len(gpuq.candidates(self.db, small, IDS)), 2)
                 self.assertEqual(gpuq.candidates(self.db, refill, IDS), [])
+                self.assertEqual(gpuq.candidates(self.db, leader, IDS), [])
                 self.assertEqual(gpuq.candidates(self.db, incoming, IDS), IDS[2:])
                 if b.current == 1 and a.poll(None)[1] == 1:
                     a.poll(1, "reserved")
