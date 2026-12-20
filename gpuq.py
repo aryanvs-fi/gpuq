@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""A single-host queue for trusted Linux workers sharing NVIDIA GPUs."""
+"""A cooperative queue for trusted Linux workers sharing NVIDIA GPUs."""
 
 import argparse
 import contextlib
 import ctypes
 import fcntl
+import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +18,7 @@ from pathlib import Path
 ROOT = Path("/var/tmp/gpuq")
 POLL = 0.25
 GRACE = 5
+BACKFILL = 600
 STOP = False
 
 
@@ -138,7 +141,7 @@ def sweep(db):
         except PermissionError:
             # A restricted view of procfs cannot prove a supervisor died.
             continue
-        if j["devices"]:
+        if j["devices"] and j["state"] != "gathering":
             db.execute(
                 "UPDATE jobs SET state='held',note='supervisor lost' WHERE id=?",
                 (j["id"],),
@@ -154,17 +157,18 @@ def job(db, key):
     return row
 
 
-def enqueue(db, args):
+def enqueue(db, args, state="queued"):
     with transaction(db):
         return db.execute(
             """INSERT INTO jobs(name,pid,owner,count,clock,state,beat,watchdog)
-            VALUES(?,?,?,?,?,'queued',?,?)""",
+            VALUES(?,?,?,?,?,?,?,?)""",
             (
                 args.name or Path(args.command[0]).name,
                 os.getpid(),
                 owner(),
                 args.gpus,
                 args.clock,
+                state,
                 time.monotonic(),
                 args.watchdog,
             ),
@@ -172,42 +176,263 @@ def enqueue(db, args):
 
 
 def candidates(db, key, ids):
-    available = dict.fromkeys(ids)
-    first = None
-    for j in rows(db):
-        if j["state"] == "queued" and not j["cancel"] and first is None:
-            first = j["id"]
-        for gpu in j["devices"].split():
-            available.pop(gpu, None)
-    return list(available) if first == key else []
+    return plan(rows(db), key, ids)
+
+
+def plan(snapshot, key, ids):
+    taken = {g for row in snapshot for g in row["devices"].split()}
+    free = [g for g in ids if g not in taken]
+    now = time.monotonic()
+    for row in snapshot:
+        if row["state"] != "queued" or row["cancel"]:
+            continue
+        if row["id"] == key:
+            return free
+        if row["count"] <= len(free):
+            del free[: row["count"]]
+        elif now - row["beat"] >= BACKFILL:
+            return []
+    return []
+
+
+def try_reserve(db, key, ids, state="starting"):
+    with transaction(db):
+        sweep(db)
+        j = job(db, key)
+        if j["cancel"] or STOP:
+            return []
+        # Only poll the driver if some possible idle count would admit
+        # this job. Outside clients may block an otherwise eligible elder.
+        snapshot = rows(db)
+        occupied = {g for row in snapshot for g in row["devices"].split()}
+        free = [g for g in ids if g not in occupied]
+        if not any(
+            len(plan(snapshot, key, free[:n])) >= j["count"]
+            for n in range(len(free), j["count"] - 1, -1)
+        ):
+            return None
+    busy = busy_devices(ids)
+    with transaction(db):
+        free = candidates(db, key, [g for g in ids if g not in busy])
+        if job(db, key)["cancel"] or STOP:
+            return []
+        if len(free) < j["count"]:
+            return None
+        chosen = free[: j["count"]]
+        db.execute(
+            "UPDATE jobs SET state=?,devices=? WHERE id=?",
+            (state, " ".join(chosen), key),
+        )
+        return chosen
 
 
 def reserve(db, key, ids):
-    # Only the head polls the driver. Never hold the writer lock during I/O.
     while not STOP:
-        with transaction(db):
-            sweep(db)
-            j = job(db, key)
-            if j["cancel"]:
-                return []
-            ready = len(candidates(db, key, ids)) >= j["count"]
-        if ready:
-            busy = busy_devices(ids)
-            with transaction(db):
-                available = [g for g in candidates(db, key, ids) if g not in busy]
-                if (
-                    len(available) >= j["count"]
-                    and not job(db, key)["cancel"]
-                    and not STOP
-                ):
-                    chosen = available[: j["count"]]
-                    db.execute(
-                        "UPDATE jobs SET state='starting',devices=? WHERE id=?",
-                        (" ".join(chosen), key),
-                    )
-                    return chosen
+        chosen = try_reserve(db, key, ids)
+        if chosen is not None:
+            return chosen
         time.sleep(POLL)
     return []
+
+
+class Gang:
+    """A single-use rendezvous on shared storage with coherent flock and rename."""
+
+    def __init__(self, args):
+        self.folder = args.gang
+        self.size = args.gang_size
+        self.wait = args.gang_wait
+        self.tries = args.gang_tries
+        self.host = socket.gethostname()
+        self.path = self.folder / "state.json"
+        self.finished = False
+
+    @contextlib.contextmanager
+    def update(self):
+        # Never take this lock across SQLite, driver calls, sleeps or launch.
+        with (self.folder / "lock").open("a") as lock:
+            deadline = time.monotonic() + self.wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Gang lock timed out")
+                    time.sleep(0.01)
+            state = (
+                json.loads(self.path.read_text())
+                if self.path.exists()
+                else {"size": self.size, "round": 1, "members": {}, "phase": "joining"}
+            )
+            old = json.dumps(state)
+            yield state
+            data = json.dumps(state)
+            if data != old:
+                tmp = self.folder / "state.tmp"
+                tmp.write_text(data)
+                tmp.replace(self.path)
+
+    def __enter__(self):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.guard = None
+        try:
+            with self.update() as state:
+                members = state["members"]
+                if state["size"] != self.size or state["phase"] != "joining":
+                    raise RuntimeError(
+                        "Gang closed or size mismatch. Use a fresh directory"
+                    )
+                if self.host in members:
+                    raise RuntimeError("Duplicate gang host")
+                slot = len(members)
+                self.guard = (self.folder / f"member.{slot}").open("x")
+                fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                members[self.host] = [slot, "waiting"]
+                if len(members) == self.size:
+                    state["phase"] = "probe"
+            return self
+        except BaseException:
+            if self.guard:
+                self.guard.close()
+            raise
+
+    def __exit__(self, *_):
+        try:
+            if not self.finished:
+                self.finish(130)
+        finally:
+            self.guard.close()
+
+    def finish(self, rc):
+        with self.update() as state:
+            if rc:
+                state["phase"] = "cancel"
+            state["members"][self.host][1] = "done"
+        self.finished = True
+
+    def poll(self, current, status=None, expired=False):
+        with self.update() as state:
+            members = state["members"]
+            for name, (slot, stage) in members.items():
+                if name == self.host or stage == "done":
+                    continue
+                # A marker alone survives SIGKILL. A live supervisor holds
+                # this lock until it has recorded its exit.
+                with (self.folder / f"member.{slot}").open("r+") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    state["phase"] = "cancel"
+                    break
+            if current == state["round"] and state["phase"] != "cancel":
+                if state["phase"] == "probe":
+                    if status in ("available", "waiting"):
+                        members[self.host][1] = status
+                    if expired or all(m[1] == "available" for m in members.values()):
+                        state["phase"] = "queue"
+                elif (
+                    expired
+                    and status not in ("available", "waiting")
+                    and state["phase"] == "queue"
+                ):
+                    if current >= self.tries:
+                        state["phase"] = "cancel"
+                    else:
+                        state["phase"] = "probe"
+                        state["round"] += 1
+                        for member in members.values():
+                            member[1] = "waiting"
+                elif status in ("armed", "reserved"):
+                    expected = {"reserved": "queue", "armed": "prepare"}[status]
+                    if state["phase"] == expected:
+                        members[self.host][1] = status
+                        if all(m[1] == status for m in members.values()):
+                            state["phase"] = "prepare" if status == "reserved" else "go"
+            # Acquire in a global order, even if local job IDs disagree.
+            # Later hosts stay outside the local queue until their turn.
+            self.eligible = all(
+                name >= self.host or member[1] == "reserved"
+                for name, member in members.items()
+            )
+            return state["phase"], state["round"]
+
+    def live(self):
+        return self.poll(None)[0] == "go"
+
+    def arm(self, db, key):
+        deadline = time.monotonic() + self.wait
+        while not STOP and not job(db, key)["cancel"]:
+            phase, _ = self.poll(self.current, "armed")
+            if phase != "prepare":
+                return phase == "go"
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Gang clock preparation timed out")
+            time.sleep(POLL)
+        return False
+
+    def reserve(self, db, key, ids):
+        deadline = time.monotonic() + self.wait
+        self.current = None
+        chosen = None
+        queued = False
+        offer = None
+        while not STOP and not job(db, key)["cancel"]:
+            phase, attempt = self.poll(
+                self.current,
+                "reserved" if chosen else offer,
+                (bool(chosen) or offer is not None) and time.monotonic() >= deadline,
+            )
+            if phase == "cancel":
+                print(
+                    "Gang canceled, lost a peer or exhausted retries", file=sys.stderr
+                )
+                return []
+            if phase != "probe":
+                offer = None
+            if phase == "joining":
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Missing gang members")
+            elif attempt != self.current:
+                db.execute(
+                    "UPDATE jobs SET state='waiting',devices='' WHERE id=?", (key,)
+                )
+                if self.current is not None:
+                    print(
+                        f"gpuq {key} released for gang retry {attempt}", file=sys.stderr
+                    )
+                    time.sleep(min(1, self.wait / 4))
+                self.current = attempt
+                chosen = None
+                queued = False
+                offer = None
+                deadline = time.monotonic() + BACKFILL
+            elif phase == "probe":
+                # Advisory only. Keep every GPU usable while a peer is full.
+                with transaction(db):
+                    sweep(db)
+                    used = {g for row in rows(db) for g in row["devices"].split()}
+                    fits = len(set(ids) - used) >= job(db, key)["count"]
+                offer = "available" if fits else "waiting"
+            elif phase == "prepare":
+                db.execute("UPDATE jobs SET state='starting' WHERE id=?", (key,))
+                return chosen
+            elif not chosen and self.eligible:
+                if not queued:
+                    db.execute(
+                        "UPDATE jobs SET state='queued',beat=? WHERE id=?",
+                        (time.monotonic(), key),
+                    )
+                    queued = True
+                chosen = try_reserve(db, key, ids, "gathering")
+                if chosen == []:
+                    return []
+                if chosen:
+                    deadline = time.monotonic() + self.wait
+                    continue
+            time.sleep(POLL)
+        return []
 
 
 def subreaper():
@@ -266,9 +491,11 @@ def drain(child):
         time.sleep(0.05)
 
 
-def launch(db, key, ids, args):
+def launch(db, key, ids, args, gang=None):
     if args.clock.isdigit():
         clocks(ids, args.clock)
+    if gang and not gang.arm(db, key):
+        return 130
     with transaction(db):
         if STOP or job(db, key)["cancel"]:
             return 130
@@ -288,7 +515,7 @@ def launch(db, key, ids, args):
         while child.poll() is None:
             now = time.monotonic()
             j = job(db, key)
-            if STOP or j["cancel"]:
+            if STOP or j["cancel"] or (gang and not gang.live()):
                 return 130
             if j["watchdog"] and now - j["beat"] >= j["watchdog"]:
                 print(f"gpuq {key} missed progress heartbeat", file=sys.stderr)
@@ -309,10 +536,17 @@ def run(db, args):
     ids = inventory()
     if args.gpus > len(ids):
         raise RuntimeError(f"Only {len(ids)} GPUs on this node")
-    key = enqueue(db, args)
+    if args.gang:
+        with Gang(args) as gang:
+            return execute(db, args, ids, gang)
+    return execute(db, args, ids)
+
+
+def execute(db, args, ids, gang=None):
+    key = enqueue(db, args, "waiting" if gang else "queued")
     try:
         print(f"gpuq {key} queued", file=sys.stderr, flush=True)
-        chosen = reserve(db, key, ids)
+        chosen = gang.reserve(db, key, ids) if gang else reserve(db, key, ids)
         if not chosen:
             return 130
         manage = args.clock != "inherit"
@@ -325,7 +559,10 @@ def run(db, args):
                 db.execute("DELETE FROM jobs WHERE id=?", (key,))
                 raise
         try:
-            return launch(db, key, chosen, args)
+            rc = launch(db, key, chosen, args, gang)
+            if gang:
+                gang.finish(rc)
+            return rc
         finally:
             # Never reset devices while any worker might still be alive.
             try:
@@ -337,9 +574,13 @@ def run(db, args):
             else:
                 raise RuntimeError("Worker cleanup incomplete, reservation held")
     finally:
+        # No clocks or children exist in gathering.
         # Any exception during cleanup leaves a durable reservation.
         with transaction(db):
-            db.execute("DELETE FROM jobs WHERE id=? AND devices=''", (key,))
+            db.execute(
+                "DELETE FROM jobs WHERE id=? AND (devices='' OR state='gathering')",
+                (key,),
+            )
             db.execute(
                 "UPDATE jobs SET state='held',note='cleanup failed' WHERE id=?", (key,)
             )
@@ -385,6 +626,8 @@ def control(db, args):
             now = time.monotonic()
             active = j["started"] and j["state"] != "held"
             age = f"{int(now - j['started'])}s" if active else "-"
+            if j["state"] in ("waiting", "queued", "gathering"):
+                age = f"{int(now - j['beat'])}s"
             beat = f"{int(now - j['beat'])}s" if j["watchdog"] and active else "-"
             state = "canceling" if j["cancel"] and j["state"] != "held" else j["state"]
             print(
@@ -424,6 +667,10 @@ def main():
         type=lambda x: x if x in ("unlocked", "inherit") else str(positive(x)),
     )
     start.add_argument("--watchdog", type=positive, metavar="SECONDS")
+    start.add_argument("--gang", type=Path, metavar="SHARED_DIR")
+    start.add_argument("--gang-size", type=positive, metavar="NODES")
+    start.add_argument("--gang-wait", type=positive, default=120, metavar="SECONDS")
+    start.add_argument("--gang-tries", type=positive, default=10)
     start.add_argument("command", nargs=argparse.REMAINDER)
     commands.add_parser("status")
     commands.add_parser("beat")
@@ -437,6 +684,8 @@ def main():
             args.command.pop(0)
         if not args.command:
             parser.error("Expected a command after --")
+        if (args.gang is None) != (args.gang_size is None):
+            parser.error("--gang and --gang-size go together")
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, stop)
     with contextlib.closing(connect()) as db:

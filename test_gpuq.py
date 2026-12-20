@@ -37,6 +37,7 @@ class Queue(unittest.TestCase):
             self.db, Namespace(gpus=n, name="test", clock="unlocked", watchdog=None)
         )
 
+    @patch.object(gpuq, "BACKFILL", 0)
     def test_contention(self):
         keys = [self.submit(n) for n in (4, 4, 8, 1, 1, 2, 4)]
 
@@ -61,6 +62,107 @@ class Queue(unittest.TestCase):
                 self.assertEqual([g for t in tasks[3:] for g in t.result(5)], IDS)
             finally:
                 self.db.execute("UPDATE jobs SET cancel=1")
+
+    def test_backfill_and_cutoff(self):
+        with patch.object(gpuq, "busy_devices", return_value=set()):
+            active, large, *small = [self.submit(n) for n in [1, 8] + [1] * 8]
+            self.assertEqual(gpuq.try_reserve(self.db, active, IDS), IDS[:1])
+            for i in reversed(range(7)):
+                self.assertEqual(gpuq.try_reserve(self.db, small[i], IDS), [IDS[i + 1]])
+            self.assertIsNone(gpuq.try_reserve(self.db, small[-1], IDS))
+            self.db.execute("DELETE FROM jobs WHERE id=?", (small[0],))
+            self.db.execute("UPDATE jobs SET beat=beat-600 WHERE id=?", (large,))
+            self.assertIsNone(gpuq.try_reserve(self.db, small[-1], IDS))
+            self.db.execute("DELETE FROM jobs WHERE devices!=''")
+            self.assertIsNone(gpuq.try_reserve(self.db, small[-1], IDS))
+            self.assertEqual(gpuq.try_reserve(self.db, large, IDS), IDS)
+
+    def test_external_client_and_older_groups(self):
+        huge, first, second = [self.submit(n) for n in (8, 4, 3)]
+        with patch.object(gpuq, "busy_devices", return_value={IDS[2]}):
+            self.assertEqual(gpuq.try_reserve(self.db, second, IDS), IDS[5:])
+            self.assertEqual(gpuq.try_reserve(self.db, first, IDS), IDS[:2] + IDS[3:5])
+            self.assertIsNone(gpuq.try_reserve(self.db, huge, IDS))
+
+    def test_crashed_gatherer_only_releases_untouched_devices(self):
+        a, b = self.submit(4), self.submit(4)
+        with patch.object(gpuq, "busy_devices", return_value=[]):
+            gpuq.try_reserve(self.db, a, IDS, "gathering")
+            gpuq.try_reserve(self.db, b, IDS)
+        with patch.object(gpuq, "identity", return_value=None):
+            gpuq.sweep(self.db)
+        self.assertEqual(
+            [(r["id"], r["state"]) for r in gpuq.rows(self.db)], [(b, "held")]
+        )
+
+    def member(self, name, size=2):
+        from argparse import Namespace
+
+        args = Namespace(
+            gang=self.root / "group", gang_size=size, gang_wait=0.15, gang_tries=2
+        )
+        with patch.object(gpuq.socket, "gethostname", return_value=name):
+            return gpuq.Gang(args)
+
+    def test_missing_member_never_reserves(self):
+        with self.member("a") as a, patch.object(gpuq, "busy_devices") as driver:
+            with self.assertRaisesRegex(RuntimeError, "Missing gang"):
+                a.reserve(self.db, self.submit(8), IDS)
+            driver.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "closed"), self.member("b"):
+            self.fail()
+
+    def test_no_stale_ready_after_supervisor_loss(self):
+        with self.member("a") as a:
+            with self.assertRaisesRegex(RuntimeError, "Duplicate"), self.member("a"):
+                self.fail()
+            with (
+                self.assertRaisesRegex(RuntimeError, "size mismatch"),
+                self.member("b", 3),
+            ):
+                self.fail()
+            b = self.member("b").__enter__()
+            self.ready(a, b)
+            self.assertEqual(b.poll(1, "reserved")[0], "queue")
+            b.guard.close()  # SIGKILL leaves the file but releases its lock
+            self.assertEqual(a.poll(1, "reserved")[0], "cancel")
+
+    def ready(self, a, b, attempt=1):
+        self.assertEqual(a.poll(attempt, "available")[0], "probe")
+        self.assertEqual(b.poll(attempt, "available")[0], "queue")
+
+    def test_retry_invalidates_late_arrivals(self):
+        with self.member("a") as a, self.member("b") as b:
+            self.ready(a, b)
+            self.assertEqual(a.poll(1, "reserved"), ("queue", 1))
+            self.assertEqual(a.poll(1, expired=True), ("probe", 2))
+            self.assertEqual(b.poll(1, "reserved"), ("probe", 2))
+            self.ready(a, b, 2)
+            self.assertEqual(a.poll(2, "reserved"), ("queue", 2))
+            self.assertEqual(a.poll(2, expired=True)[0], "cancel")
+            self.assertEqual(b.poll(2, "reserved")[0], "cancel")
+
+    def test_both_barriers_and_exit(self):
+        with self.member("a") as a, self.member("b") as b:
+            self.ready(a, b)
+            self.assertEqual(a.poll(1, "reserved")[0], "queue")
+            self.assertEqual(b.poll(1, "reserved")[0], "prepare")
+            self.assertEqual(a.poll(1, expired=True)[0], "prepare")
+            self.assertEqual(a.poll(1, "armed")[0], "prepare")
+            self.assertEqual(b.poll(1, "armed")[0], "go")
+            self.assertTrue(a.live())
+            b.finish(0)
+            self.assertTrue(a.live())
+            a.finish(0)
+
+    def test_failure_cancels_peers(self):
+        with self.member("a") as a, self.member("b") as b:
+            self.ready(a, b)
+            a.poll(1, "reserved")
+            b.poll(1, "reserved")
+            a.poll(1, "armed")
+            b.finish(1)
+            self.assertEqual(a.poll(1, "armed")[0], "cancel")
 
     def test_dead_owner(self):
         key = self.submit(2)
