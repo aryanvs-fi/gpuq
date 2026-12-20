@@ -150,3 +150,33 @@ class Gang(QueueCase):
             with patch.object(gpuq, "try_reserve", side_effect=turnover) as claim:
                 self.assertEqual(a.reserve(self.db, key, IDS), [])
                 claim.assert_called_once()
+
+    def test_later_host_protects_capacity_across_retries(self):
+        with self.member("a") as a, self.member("b") as b:
+            key = self.submit(6)
+            self.db.execute(
+                "UPDATE jobs SET state='waiting',beat=beat-601 WHERE id=?", (key,)
+            )
+            small = self.submit(2)
+            refill = self.submit(1)
+            incoming = self.submit(6)
+            self.db.execute("UPDATE jobs SET note='gang' WHERE id=?", (incoming,))
+            self.ready(a, b)
+
+            def observe(_):
+                # B sees the new round before A reserves. Only two spare
+                # devices may go to locals, even during the retry pause.
+                self.assertFalse(b.eligible)
+                self.assertEqual(len(gpuq.candidates(self.db, small, IDS)), 2)
+                self.assertEqual(gpuq.candidates(self.db, refill, IDS), [])
+                self.assertEqual(gpuq.candidates(self.db, incoming, IDS), IDS[2:])
+                if b.current == 1 and a.poll(None)[1] == 1:
+                    a.poll(1, "reserved")
+                    a.poll(1, expired=True)
+                elif b.current == 2:
+                    self.db.execute("UPDATE jobs SET cancel=1 WHERE id=?", (key,))
+
+            with patch.object(gpuq.time, "sleep", side_effect=observe) as pause:
+                self.assertEqual(b.reserve(self.db, key, IDS), [])
+                self.assertGreaterEqual(pause.call_count, 2)
+            self.assertEqual(gpuq.candidates(self.db, refill, IDS), IDS[2:])

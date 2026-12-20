@@ -183,15 +183,29 @@ def plan(snapshot, key, ids):
     taken = {g for row in snapshot for g in row["devices"].split()}
     free = [g for g in ids if g not in taken]
     now = time.monotonic()
+    protected = 0
     for row in snapshot:
-        if row["state"] != "queued" or row["cancel"]:
+        if row["cancel"]:
             continue
+        aged = now - row["beat"] >= BACKFILL
+        if row["state"] == "waiting" and row["note"] == "gang" and aged:
+            # Stop local refills even between rounds on later hosts. A gang
+            # already acquiring in hostname order must still be able to pass
+            # a waiting one, or opposite local arrival orders could deadlock.
+            protected += row["count"]
+            continue
+        if row["state"] != "queued":
+            continue
+        eligible = row["note"] == "gang"
+        capacity = len(free) if eligible else max(0, len(free) - protected)
         if row["id"] == key:
-            return free
-        if row["count"] <= len(free):
+            return free[:capacity]
+        if row["count"] <= capacity:
             del free[: row["count"]]
-        elif now - row["beat"] >= BACKFILL:
-            return []
+        elif aged:
+            if eligible or not protected:
+                return []
+            protected = len(free)
     return []
 
 
@@ -396,7 +410,8 @@ class Gang:
                     raise RuntimeError("Missing gang members")
             elif attempt != self.current:
                 db.execute(
-                    "UPDATE jobs SET state='waiting',devices='' WHERE id=?", (key,)
+                    "UPDATE jobs SET state='waiting',devices='',note='gang' WHERE id=?",
+                    (key,),
                 )
                 if self.current is not None:
                     print(

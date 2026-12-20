@@ -17,6 +17,8 @@ gpuq.socket.gethostname = lambda: gpuq.ROOT.name
 gpuq.inventory = lambda: ["GPU-0"]
 gpuq.busy_devices = lambda ids: set(ids) if (gpuq.ROOT / "busy").exists() else set()
 gpuq.POLL = .02
+if (gpuq.ROOT.parent / 'aged').exists():
+    gpuq.BACKFILL = 0
 gpuq.GRACE = .1
 if sys.platform != "linux":
     # macOS has no Linux procfs, and these fixtures have no grandchildren.
@@ -90,6 +92,10 @@ class GangProcesses(unittest.TestCase):
             if time.monotonic() > end:
                 self.fail(f"Timed out: {self.snapshot('a')} {self.snapshot('b')}")
             time.sleep(0.02)
+
+    def test_aged_opposite_arrival_order(self):
+        (self.root / "aged").touch()
+        self.test_opposite_arrival_order()
 
     def test_opposite_arrival_order(self):
         x = self.start("a", "red", "time.sleep(.1)")
