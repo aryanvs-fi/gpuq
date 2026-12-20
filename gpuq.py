@@ -407,7 +407,7 @@ class Gang:
                 chosen = None
                 queued = False
                 offer = None
-                deadline = time.monotonic() + BACKFILL
+                deadline = job(db, key)["beat"] + BACKFILL
             elif phase == "probe":
                 # Advisory only. Keep every GPU usable while a peer is full.
                 with transaction(db):
@@ -421,8 +421,8 @@ class Gang:
             elif not chosen and self.eligible:
                 if not queued:
                     db.execute(
-                        "UPDATE jobs SET state='queued',beat=? WHERE id=?",
-                        (time.monotonic(), key),
+                        "UPDATE jobs SET state='queued' WHERE id=?",
+                        (key,),
                     )
                     queued = True
                 chosen = try_reserve(db, key, ids, "gathering")
@@ -523,8 +523,14 @@ def launch(db, key, ids, args, gang=None):
             time.sleep(POLL)
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
-        drain(child)
-        child.poll()
+        # A stuck descendant can delay local cleanup indefinitely. Let
+        # peers start draining as soon as the command fails or is canceled.
+        try:
+            if gang and child.returncode != 0:
+                gang.finish(130)
+        finally:
+            drain(child)
+            child.poll()
 
 
 def run(db, args):
@@ -560,9 +566,6 @@ def execute(db, args, ids, gang=None):
                 raise
         try:
             rc = launch(db, key, chosen, args, gang)
-            if gang:
-                gang.finish(rc)
-            return rc
         finally:
             # Never reset devices while any worker might still be alive.
             try:
@@ -573,6 +576,9 @@ def execute(db, args, ids, gang=None):
                 db.execute("DELETE FROM jobs WHERE id=?", (key,))
             else:
                 raise RuntimeError("Worker cleanup incomplete, reservation held")
+        if gang and not gang.finished:
+            gang.finish(rc)
+        return rc
     finally:
         # No clocks or children exist in gathering.
         # Any exception during cleanup leaves a durable reservation.

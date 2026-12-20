@@ -164,6 +164,82 @@ class Queue(unittest.TestCase):
             b.finish(1)
             self.assertEqual(a.poll(1, "armed")[0], "cancel")
 
+    def test_gang_failure_before_drain(self):
+        from argparse import Namespace
+
+        with self.member("a") as a, self.member("b") as b:
+            self.ready(a, b)
+            a.poll(1, "reserved")
+            b.poll(1, "reserved")
+            b.poll(1, "armed")
+            a.current = 1
+            key = self.submit(1)
+            with (
+                patch.object(gpuq.subprocess, "Popen") as start,
+                patch.object(gpuq, "drain") as drain,
+            ):
+                start.return_value.poll.return_value = 17
+                start.return_value.returncode = 17
+
+                def check_peer(_):
+                    self.assertEqual(b.poll(None)[0], "cancel")
+                    self.assertEqual(gpuq.job(self.db, key)["state"], "running")
+
+                drain.side_effect = check_peer
+                args = Namespace(clock="inherit", command=["worker"])
+                self.assertEqual(gpuq.launch(self.db, key, IDS[:1], args, a), 17)
+                drain.assert_called_once()
+
+    def test_clock_cleanup_failure_cancels_peers(self):
+        from argparse import Namespace
+
+        args = Namespace(clock="unlocked", name="test", watchdog=None, gpus=1)
+        with self.member("b") as b:
+            with (
+                self.assertRaisesRegex(RuntimeError, "reset failed"),
+                self.member("a") as a,
+            ):
+                self.ready(a, b)
+                a.poll(1, "reserved")
+                b.poll(1, "reserved")
+                a.poll(1, "armed")
+                b.poll(1, "armed")
+
+                def reserve(db, key, ids):
+                    db.execute(
+                        "UPDATE jobs SET devices='GPU-0',state='starting' WHERE id=?",
+                        (key,),
+                    )
+                    return ids[:1]
+
+                with (
+                    patch.object(a, "reserve", reserve),
+                    patch.object(gpuq, "launch", return_value=0),
+                    patch.object(
+                        gpuq, "clocks", side_effect=[None, RuntimeError("reset failed")]
+                    ),
+                    patch.object(os, "waitpid", side_effect=ChildProcessError),
+                ):
+                    gpuq.execute(self.db, args, IDS, a)
+            self.assertFalse(b.live())
+            self.assertEqual(gpuq.rows(self.db)[0]["state"], "held")
+
+    def test_aged_gang_stops_backfill_after_probe(self):
+        with self.member("a") as a, self.member("b"):
+            key = self.submit(8)
+            self.db.execute(
+                "UPDATE jobs SET state='waiting',beat=beat-601 WHERE id=?", (key,)
+            )
+            small = self.submit(1)
+
+            def turnover(db, group, ids, state):
+                self.assertEqual(gpuq.candidates(db, small, ids[1:]), [])
+                return []
+
+            with patch.object(gpuq, "try_reserve", side_effect=turnover) as claim:
+                self.assertEqual(a.reserve(self.db, key, IDS), [])
+                claim.assert_called_once()
+
     def test_dead_owner(self):
         key = self.submit(2)
         self.submit(8)
