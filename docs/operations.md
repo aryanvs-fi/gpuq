@@ -6,7 +6,7 @@ Each node schedules independently. Connect to the chosen node and run there. All
 
 ## Ownership
 
-Each command supervises its own workload. SQLite serializes whole-group reservations by GPU UUID. The scheduler walks requests in order, setting aside capacity for each older request that fits. A blocked request can be bypassed for 600 seconds from submission. After that, no new job can pass it. Already running jobs keep their GPUs until they finish. This bounds bypass time, not start time. A stopped queue head can block the line. Cancel it by ID. Avoid nested submissions and dependencies on other queued jobs.
+Each command supervises its own workload. SQLite serializes whole-group reservations by GPU UUID. The scheduler walks requests in order, setting aside capacity for each older request that fits. A queued request can be bypassed for 600 seconds from submission. After that, no newer job can pass it while it is queued. Gang members in the waiting state leave capacity available until their turn. Already running jobs keep their GPUs until they finish. This bounds bypass time, not start time. A stopped queue head can block the line. Cancel it by ID. Avoid nested submissions and dependencies on other queued jobs.
 
 The queue skips devices with visible compute clients. The driver check cannot prevent an outside process from starting later. GPU visibility is cooperative. Never override the mask, launch through a separate service, or change clocks outside gpuq. Use device cgroups for untrusted workloads. Allocate separate rendezvous ports for simultaneous distributed jobs.
 
@@ -32,3 +32,7 @@ Cancellation sends TERM and escalates to KILL after five seconds. Detached desce
 ## Recovery
 
 A dead waiter is removed automatically. Lost supervisors and failed cleanup leave devices held. Check `gpuq status`, inspect the process tree and GPU clients, stop any surviving workers from that job and fix driver errors. Only then run `gpuq recover ID --workers-gone`. An empty nvidia-smi listing alone cannot rule out a worker that has yet to initialize CUDA. Recovery checks for active compute clients and resets managed clocks before releasing the reservation.
+
+## Testing
+
+From the repository root, run `python3 -m unittest discover -s tests -v`. The tests simulate GPU inventory and use temporary queue directories. Linux runs the full process supervision suite. The gang tests use separate local subprocesses, so validate locking on the actual shared mount before deploying.

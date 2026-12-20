@@ -14,10 +14,10 @@ Run non-interactive workloads in separate shells. Each job gets all its GPUs tog
 
 Every agent must use gpuq on the same host and respect `CUDA_VISIBLE_DEVICES`. Use local device numbers starting at zero. Keep the command in the foreground.
 
-For distributed jobs, run one command per node with the same fresh directory on shared storage. [Check filesystem requirements first](OPERATIONS.md#multi-node-jobs).
+For distributed jobs, run one command per node with the same fresh directory on shared storage. [Check filesystem requirements first](docs/operations.md#multi-node-jobs).
 
 ```sh
 gpuq run -g 8 --gang /shared/gangs/run-7 --gang-size 4 -- ./train.sh
 ```
 
-[Requirements, hang detection and recovery](OPERATIONS.md)
+[Requirements, hang detection and recovery](docs/operations.md)
